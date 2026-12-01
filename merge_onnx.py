@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 import onnx
-from onnx import checker, compose, helper
+from onnx import TensorProto, checker, compose, helper, numpy_helper
 
 
 def boundary_values(first, second):
@@ -29,6 +29,81 @@ def check_connection(source, target):
     for axis, (x, y) in enumerate(zip(left, right)):
         if x.HasField("dim_value") and y.HasField("dim_value") and x.dim_value != y.dim_value:
             raise ValueError(f"{label}: axis {axis} differs ({x.dim_value} vs {y.dim_value})")
+
+
+def constant_definitions(graph):
+    definitions = {t.name: t for t in graph.initializer}
+    for node in graph.node:
+        if node.domain in ("", "ai.onnx") and node.op_type == "Constant":
+            definitions[node.output[0]] = node
+    return definitions
+
+
+def constant_tensor(definition):
+    """Read the ONNX dtype, dimensions and contents independently of storage form."""
+    if isinstance(definition, TensorProto):
+        return definition
+    attr, = definition.attribute
+    if attr.name == "value":
+        return attr.t
+    scalar_types = {"float": TensorProto.FLOAT, "int": TensorProto.INT64,
+                    "string": TensorProto.STRING}
+    field = attr.name.removeprefix("value_")
+    dtype = scalar_types.get(field.rstrip("s"))
+    if dtype is None:
+        raise ValueError(f"Unsupported Constant attribute {attr.name!r} on {definition.output[0]!r}")
+    values = helper.get_attribute_value(attr)
+    if field.endswith("s"):
+        return helper.make_tensor("", dtype, [len(values)], values)
+    return helper.make_tensor("", dtype, [], [values])
+
+
+def same_constant(left, right):
+    if left.data_type != right.data_type or list(left.dims) != list(right.dims):
+        return False
+    # Compare string bytes directly, including arbitrary non-UTF8 payloads.
+    if left.data_type == TensorProto.STRING:
+        return list(left.string_data) == list(right.string_data)
+    a = numpy_helper.to_array(left)
+    b = numpy_helper.to_array(right)
+    return a.tobytes() == b.tobytes()
+
+
+def share_constants(first, second, connections):
+    a, b = constant_definitions(first), constant_definitions(second)
+    shared = a.keys() & b.keys()
+    if not shared:
+        return []
+    graph_inputs = {p.name for graph in (first, second) for p in graph.input}
+    outputs = {p.name for p in first.output}
+    used_outputs = {src for src, _ in connections}
+    second_outputs = {p.name for p in second.output}
+    restore_outputs = []
+    for name in sorted(shared):
+        if name in graph_inputs:
+            raise ValueError(f"{name!r} is an overridable graph input, not a fixed constant.")
+        left, right = constant_tensor(a[name]), constant_tensor(b[name])
+        if not same_constant(left, right):
+            raise ValueError(f"Conflicting constant {name!r}: dtype, shape, or values differ. "
+                             "One tensor name cannot represent both in a flat graph.")
+        port = helper.make_tensor_value_info(name, left.data_type, list(left.dims))
+        # Expose the shared value as a temporary link for ONNX composition.
+        if name not in outputs:
+            first.output.append(port)
+        elif name not in used_outputs and name not in second_outputs:
+            restore_outputs.append(next(p for p in first.output if p.name == name))
+        second.input.append(port)
+        connections.append((name, name))
+        print(f"  Sharing constant {name}")
+    for group in (second.initializer, second.value_info):
+        for index in reversed(range(len(group))):
+            if group[index].name in shared:
+                del group[index]
+    for index in reversed(range(len(second.node))):
+        node = second.node[index]
+        if node.output and node.output[0] in shared:
+            del second.node[index]
+    return restore_outputs
 
 
 def main():
@@ -67,7 +142,16 @@ def main():
         check_connection(outputs[src], inputs[dst])
         print(f"  Connecting {src} -> {dst}")
 
+    restore_outputs = []
+    if not args.prefix2:
+        restore_outputs = share_constants(first.graph, second.graph, pairs)
     merged = compose.merge_models(first, second, io_map=pairs, prefix2=args.prefix2)
+    if restore_outputs:
+        ports = {p.name: p for p in [*merged.graph.output, *restore_outputs]}
+        order = dict.fromkeys([*outputs, *(p.name for p in second.graph.output)])
+        ordered_ports = [ports[name] for name in order if name in ports]
+        del merged.graph.output[:]
+        merged.graph.output.extend(ordered_ports)
     checker.check_model(merged, full_check=True)
     onnx.save(merged, args.output)
     print(f"Saved {args.output}")
